@@ -25,6 +25,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -32,6 +34,26 @@ import (
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
 )
+
+// This is an extension to test.EquateErrors, that treats errors as equal if one is a substring of another.
+// We need this to write assertions on terraform CLI errors wrapped by Classify()
+func errorContainsSubstring() cmp.Option {
+	return cmp.Comparer(func(a, b error) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+
+		av := reflect.ValueOf(a)
+		bv := reflect.ValueOf(b)
+		if av.Type() != bv.Type() {
+			return false
+		}
+
+		as := a.Error()
+		bs := b.Error()
+		return strings.Contains(as, bs) || strings.Contains(bs, as)
+	})
+}
 
 // Terraform binary to invoke.
 var tfBinaryPath = func() string {
@@ -401,9 +423,9 @@ func TestInitDiffApplyDestroy(t *testing.T) {
 				ctx: context.Background(),
 			},
 			want: want{
-				init:  errors.New("module not found"),
-				diff:  errors.New("no configuration files"),
-				apply: errors.New("no configuration files"),
+				init:  errors.New("Module not found"),
+				diff:  errors.New("No configuration files"),
+				apply: errors.New("No configuration files"),
 				// Apparently destroy 'works' in this situation ¯\_(ツ)_/¯
 			},
 		},
@@ -424,7 +446,7 @@ func TestInitDiffApplyDestroy(t *testing.T) {
 				o:   []Option{WithVar("boop", "doop!")},
 			},
 			want: want{
-				destroy: errors.New("value for undeclared variable"),
+				destroy: errors.New("Value for undeclared variable"),
 			},
 		},
 	}
@@ -442,13 +464,14 @@ func TestInitDiffApplyDestroy(t *testing.T) {
 			tf := Harness{Path: tfBinaryPath, Dir: dir, UsePluginCache: false}
 
 			err = tf.Init(tc.initArgs.ctx, tc.initArgs.o...)
-			if diff := cmp.Diff(tc.want.init, err, test.EquateErrors()); diff != "" {
+			//if diff := cmp.Diff(tc.want.init, err, test.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.want.init, err, errorContainsSubstring()); diff != "" {
 				t.Errorf("\n%s\ntf.Init(...): -want error, +got error:\n%s", tc.reason, diff)
 			}
 
 			differs, err := tf.Diff(tc.diffArgs.ctx, tc.diffArgs.o...)
 			t.Logf("Want %t, got %t", tc.want.differsBeforeApply, differs)
-			if diff := cmp.Diff(tc.want.diff, err, test.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.want.diff, err, errorContainsSubstring()); diff != "" {
 				t.Errorf("\n%s\ntf.Diff(...): -want error, +got error (before apply):\n%s", tc.reason, diff)
 			}
 			if diff := cmp.Diff(tc.want.differsBeforeApply, differs); diff != "" {
@@ -456,12 +479,12 @@ func TestInitDiffApplyDestroy(t *testing.T) {
 			}
 
 			err = tf.Apply(tc.applyArgs.ctx, tc.applyArgs.o...)
-			if diff := cmp.Diff(tc.want.apply, err, test.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.want.apply, err, errorContainsSubstring()); diff != "" {
 				t.Errorf("\n%s\ntf.Apply(...): -want error, +got error:\n%s", tc.reason, diff)
 			}
 
 			differs, err = tf.Diff(tc.diffArgs.ctx, tc.diffArgs.o...)
-			if diff := cmp.Diff(tc.want.diff, err, test.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.want.diff, err, errorContainsSubstring()); diff != "" {
 				t.Errorf("\n%s\ntf.Diff(...): -want error, +got error (after apply):\n%s", tc.reason, diff)
 			}
 			if diff := cmp.Diff(tc.want.differsAfterApply, differs); diff != "" {
@@ -469,7 +492,97 @@ func TestInitDiffApplyDestroy(t *testing.T) {
 			}
 
 			err = tf.Destroy(tc.destroyArgs.ctx, tc.destroyArgs.o...)
-			if diff := cmp.Diff(tc.want.destroy, err, test.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.want.destroy, err, errorContainsSubstring()); diff != "" {
+				t.Errorf("\n%s\ntf.Destroy(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}
+
+func TestApplyThenPlanAgain(t *testing.T) {
+	type initArgs struct {
+		ctx context.Context
+		o   []InitOption
+	}
+	type args struct {
+		ctx context.Context
+		o   []Option
+	}
+	type want struct {
+		init    error
+		apply   error
+		plan    error
+		destroy error
+
+		planOutput PlanOutput
+	}
+
+	cases := map[string]struct {
+		reason      string
+		initArgs    initArgs
+		applyArgs   args
+		planArgs    args
+		destroyArgs args
+		want        want
+	}{
+		"Simple": {
+			reason: "It should be possible to initialize a simple Terraform module, then apply with one variable, and plan with another",
+			initArgs: initArgs{
+				ctx: context.Background(),
+				o:   []InitOption{FromModule(filepath.Join(tfTestDataPath(), "nullmodule"))},
+			},
+			applyArgs: args{
+				ctx: context.Background(),
+				o:   []Option{WithVar("coolness", "extreme")},
+			},
+			planArgs: args{
+				ctx: context.Background(),
+				o:   []Option{WithVar("coolness", "azaza")},
+			},
+			destroyArgs: args{
+				ctx: context.Background(),
+				o:   []Option{WithVar("coolness", "extreme")},
+			},
+			want: want{
+				planOutput: PlanOutput{
+					Changes: []PlannedChange{
+						{Address: "null_resource.test", Actions: []string{"delete", "create"}},
+						{Address: "random_id.test", Actions: []string{"no-op"}},
+					},
+				},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "provider-terraform-test")
+			if err != nil {
+				t.Fatalf("Cannot create temporary directory: %v", err)
+			}
+			defer os.RemoveAll(dir)
+
+			tf := Harness{Path: tfBinaryPath, Dir: dir, UsePluginCache: false}
+
+			err = tf.Init(tc.initArgs.ctx, tc.initArgs.o...)
+			if diff := cmp.Diff(tc.want.init, err, errorContainsSubstring()); diff != "" {
+				t.Errorf("\n%s\ntf.Init(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+
+			err = tf.Apply(tc.applyArgs.ctx, tc.applyArgs.o...)
+			if diff := cmp.Diff(tc.want.apply, err, errorContainsSubstring()); diff != "" {
+				t.Errorf("\n%s\ntf.Apply(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+
+			planOutput, err := tf.Plan(tc.planArgs.ctx, tc.planArgs.o...)
+			if diff := cmp.Diff(tc.want.plan, err, errorContainsSubstring()); diff != "" {
+				t.Errorf("\n%s\ntf.Plan(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.planOutput, planOutput, cmp.AllowUnexported(PlanOutput{})); diff != "" {
+				t.Errorf("\n%s\ntf.Plan(...): -want error, +got error:\n%s", tc.reason, diff)
+			}
+
+			err = tf.Destroy(tc.destroyArgs.ctx, tc.destroyArgs.o...)
+			if diff := cmp.Diff(tc.want.destroy, err, errorContainsSubstring()); diff != "" {
 				t.Errorf("\n%s\ntf.Destroy(...): -want error, +got error:\n%s", tc.reason, diff)
 			}
 		})
@@ -492,7 +605,7 @@ func TestGenerateChecksum(t *testing.T) {
 			module: "testdata/outputmodule",
 			ctx:    context.Background(),
 			want: want{
-				output: "d41d8cd98f00b204e9800998ecf8427e",
+				output: "21a2798521953aff7a169e1e4c87e595",
 			},
 		},
 	}
